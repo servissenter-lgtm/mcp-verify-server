@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+# локальная рабочая заявка с e-mail и черновиками — не публикуется в репо
+listing-submission.md

@@ -1,0 +1,68 @@
+# mcp-verify-server
+
+MCP server for **environment state checks** — gives AI agents an external signal
+before they act. Checks TCP port, file, OS process and HTTP endpoint; runs
+verify + reverify (double measurement) and returns a verdict with evidence.
+
+**Checks:** TCP port · file · OS process · HTTP endpoint
+**Verdict:** `confirmed` / `refuted` / `unknown` (verify + reverify, confidence 0.95 / 0.5)
+**Guard:** `allow` / `review` / `block` + `why` + nested `fact` (with `evidence`, `cost_s` — probe duration in seconds)
+
+**Not:** counterparty/EGRYUL verification · 1C/CRM replacement · billing endpoint
+(stdio cannot charge per call) · remote service (runs locally over stdio).
+
+## Tools
+
+| Tool | Input | Output |
+|---|---|---|
+| `verify_fact` | `check_type` (`port` / `file` / `process` / `http`), `target`, `claim` (`present` default, or `absent`) | `verdict` (`confirmed` / `refuted` / `unknown`), `confidence`, `verify`, `reverify`, `evidence`, `cost_s`, `source` |
+| `guard_action` | `action`, `check_type`, `target`, `claim` | `verdict` (`allow` / `review` / `block`), `confidence`, `why`, nested `fact` |
+
+Verdict rules:
+
+- both measurements (verify + reverify) agree and support the claim → `confirmed` (confidence 0.95) → `allow`;
+- both measurements refute the claim → `refuted` (confidence 0.95) → `block`;
+- measurements disagree, input is invalid, or the check is not applicable → `unknown` → `review`.
+
+## What it does NOT do
+
+- It does **not** verify arbitrary facts or counterparties (EGRYUL/FNS, etc.).
+  That requires an external data source; this server only checks **environment state**
+  visible to the running process.
+- It does **not** replace 1C/CRM or any business system.
+- It is **not** a billing endpoint: stdio transport cannot charge per call.
+
+## Install
+
+```bash
+pip install "mcp>=2"
+python mcp_verify_server.py
+```
+
+## MCP client config (stdio)
+
+```json
+{
+  "mcpServers": {
+    "verify-server": {
+      "command": "python",
+      "args": ["C:\\path\\to\\mcp_verify_server.py"]
+    }
+  }
+}
+```
+
+## Tests
+
+```bash
+python test_mcp_verify.py
+# -> ВСЕ ПРОВЕРКИ ПРОШЛИ
+```
+
+Three test cases via a real MCP client: `tools/list`; open TCP port → `confirmed` / `allow`;
+closed TCP port → `refuted` / `block`; existing and missing file → `confirmed` / `refuted` → `block`;
+invalid input → `review`.
+
+## License
+
+MIT (see `LICENSE`).
