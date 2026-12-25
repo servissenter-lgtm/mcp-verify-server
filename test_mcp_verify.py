@@ -101,7 +101,7 @@ async def main() -> int:
                 tools = await session.list_tools()
                 names = sorted(t.name for t in tools.tools)
                 print("Tools:", names)
-                check("tools/list", names == ["guard_action", "verify_fact"], str(names))
+                check("tools/list", names == ["guard_action", "verify_fact", "verify_many"], str(names))
 
                 print("Кейс 1: порт слушает, claim=present")
                 fact = await call(session, "verify_fact", {"check_type": "port", "target": open_addr})
@@ -197,6 +197,19 @@ async def main() -> int:
                 fact = await call(session, "verify_fact", {"check_type": "file", "target": SERVER, "timeout_s": 0})
                 print("   fact:", json.dumps(fact, ensure_ascii=False))
                 check("timeout_s вне диапазона → unknown", fact.get("verdict") == "unknown", f"verdict={fact.get('verdict')}")
+
+                print("Кейс 9: verify_many — пакетная проверка")
+                res = await call(session, "verify_many", {"checks": [
+                    {"check_type": "file", "target": SERVER},
+                    {"check_type": "file", "target": os.path.join(HERE, "__no_such_file__.txt")},
+                    {"check_type": "dns", "target": "example.com"},
+                ]})
+                print("   result:", json.dumps(res, ensure_ascii=False)[:400])
+                check("verify_many total=3", res.get("total") == 3, f"total={res.get('total')}")
+                check("verify_many summary", res.get("summary") == {"confirmed": 1, "refuted": 1, "unknown": 1},
+                      str(res.get("summary")))
+                bad = await call(session, "verify_many", {"checks": []})
+                check("verify_many пустой список → error", bool(bad.get("error")), str(bad.get("error"))[:60])
 
                 print("Доп: некорректный вход → review")
                 bad = await call(session, "guard_action", {"action": "x", "check_type": "dns", "target": "example.com"})

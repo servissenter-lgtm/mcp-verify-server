@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 
 from mcp.server.mcpserver import MCPServer
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 TRUSTED_CONFIDENCE = 0.95
 UNKNOWN_CONFIDENCE = 0.5
 PORT_TIMEOUT = 4.0
@@ -303,6 +303,57 @@ def guard_action(
         "confidence": fact["confidence"],
         "why": why,
         "fact": fact,
+    }
+
+
+MAX_BATCH = 20
+
+
+@mcp.tool(
+    name="verify_many",
+    description=(
+        "Пакетная проверка до 20 утверждений о среде за один вызов. "
+        "checks: список объектов {check_type, target, claim?, timeout_s?}. "
+        "Возвращает results (по каждому: verdict confirmed|refuted|unknown, observed, "
+        "confidence, evidence, cost_s) и summary (confirmed/refuted/unknown)."
+    ),
+)
+def verify_many(checks: list[dict]) -> dict:
+    if not isinstance(checks, list) or not checks:
+        return {
+            "tool": "verify_many",
+            "error": "checks должен быть непустым списком до 20 элементов",
+            "total": 0, "results": [],
+            "summary": {"confirmed": 0, "refuted": 0, "unknown": 0},
+        }
+    if len(checks) > MAX_BATCH:
+        return {
+            "tool": "verify_many",
+            "error": f"не более {MAX_BATCH} проверок за вызов (получено {len(checks)})",
+            "total": 0, "results": [],
+            "summary": {"confirmed": 0, "refuted": 0, "unknown": 0},
+        }
+    results = []
+    summary = {"confirmed": 0, "refuted": 0, "unknown": 0}
+    for i, item in enumerate(checks):
+        if not isinstance(item, dict):
+            fact = _unknown("", "", "present", "проверка должна быть объектом {check_type, target, claim?}")
+        else:
+            ct = (item.get("check_type") or "")
+            tg = (item.get("target") or "")
+            ct = ct.strip() if isinstance(ct, str) else ""
+            tg = tg.strip() if isinstance(tg, str) else ""
+            claim = item.get("claim", "present")
+            claim = claim if isinstance(claim, str) else "present"
+            tmo = item.get("timeout_s")
+            fact = _verdict(ct, tg, claim, tmo)
+        results.append({"index": i, **fact})
+        summary[fact["verdict"]] = summary.get(fact["verdict"], 0) + 1
+    return {
+        "tool": "verify_many",
+        "total": len(results),
+        "results": results,
+        "summary": summary,
     }
 
 
