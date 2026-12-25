@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-"""test_mcp_verify.py — 3 тест-кейса для mcp_verify_server.py через настоящий MCP-клиент (stdio).
+"""test_mcp_verify.py — тест-кейсы для mcp_verify_server.py через настоящий MCP-клиент (stdio).
+
+Базовые 3 кейса + адверсариальные (claim=absent, каталог вместо файла, невалидный URL,
+HTTP 200/404, процесс, некорректный вход).
 
 Запуск:
   python test_mcp_verify.py
@@ -7,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import http.server
 import json
 import os
 import socket
@@ -68,8 +72,26 @@ def free_listener() -> tuple[socket.socket, str, threading.Event]:
     return sock, f"{host}:{port}", stop
 
 
+class _Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        code = 200 if self.path == "/ok" else 404
+        self.send_response(code)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+def start_http() -> tuple[http.server.ThreadingHTTPServer, int]:
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, srv.server_address[1]
+
+
 async def main() -> int:
     sock, open_addr, stop = free_listener()
+    http_srv, http_port = start_http()
     params = StdioServerParameters(command=sys.executable, args=[SERVER], cwd=HERE)
     try:
         async with stdio_client(params) as (read, write):
@@ -112,12 +134,46 @@ async def main() -> int:
                 print("   guard:", json.dumps({k: guard[k] for k in ("verdict", "confidence", "why")}, ensure_ascii=False))
                 check("guard_action file block", guard.get("verdict") == "block", f"verdict={guard.get('verdict')}")
 
+                print("Кейс 4: claim=absent — открытый порт опровергает отсутствие, закрытый подтверждает")
+                fact = await call(session, "verify_fact", {"check_type": "port", "target": open_addr, "claim": "absent"})
+                print("   fact:", json.dumps(fact, ensure_ascii=False))
+                check("absent на открытом порту → refuted", fact.get("verdict") == "refuted", f"verdict={fact.get('verdict')}")
+                fact = await call(session, "verify_fact", {"check_type": "port", "target": "127.0.0.1:1", "claim": "absent"})
+                print("   fact:", json.dumps(fact, ensure_ascii=False))
+                check("absent на закрытом порту → confirmed", fact.get("verdict") == "confirmed", f"verdict={fact.get('verdict')}")
+
+                print("Кейс 5: каталог вместо файла → не файл (refuted)")
+                fact = await call(session, "verify_fact", {"check_type": "file", "target": HERE})
+                print("   fact:", json.dumps(fact, ensure_ascii=False))
+                check("каталог не считается файлом", fact.get("verdict") == "refuted", f"verdict={fact.get('verdict')}")
+
+                print("Кейс 6: HTTP — 200 подтверждает, 404 опровергает, невалидный URL → unknown/review")
+                fact = await call(session, "verify_fact", {"check_type": "http", "target": f"http://127.0.0.1:{http_port}/ok"})
+                print("   fact:", json.dumps(fact, ensure_ascii=False))
+                check("http 200 → confirmed", fact.get("verdict") == "confirmed", f"verdict={fact.get('verdict')}")
+                fact = await call(session, "verify_fact", {"check_type": "http", "target": f"http://127.0.0.1:{http_port}/missing"})
+                print("   fact:", json.dumps(fact, ensure_ascii=False))
+                check("http 404 → refuted", fact.get("verdict") == "refuted", f"verdict={fact.get('verdict')}")
+                bad_url = await call(session, "guard_action", {"action": "fetch", "check_type": "http", "target": "example.com"})
+                print("   guard:", json.dumps({k: bad_url[k] for k in ("verdict", "confidence", "why")}, ensure_ascii=False))
+                check("невалидный URL → review", bad_url.get("verdict") == "review", f"verdict={bad_url.get('verdict')}")
+
+                print("Кейс 7: процесс — python есть, выдуманного нет")
+                fact = await call(session, "verify_fact", {"check_type": "process", "target": "python"})
+                print("   fact:", json.dumps(fact, ensure_ascii=False))
+                check("process python → confirmed", fact.get("verdict") == "confirmed", f"verdict={fact.get('verdict')}")
+                fact = await call(session, "verify_fact", {"check_type": "process", "target": "no_such_proc_xyz"})
+                print("   fact:", json.dumps(fact, ensure_ascii=False))
+                check("process no_such_proc_xyz → refuted", fact.get("verdict") == "refuted", f"verdict={fact.get('verdict')}")
+
                 print("Доп: некорректный вход → review")
                 bad = await call(session, "guard_action", {"action": "x", "check_type": "dns", "target": "example.com"})
                 check("guard_action review", bad.get("verdict") == "review", f"verdict={bad.get('verdict')}")
     finally:
         stop.set()
         sock.close()
+        http_srv.shutdown()
+        http_srv.server_close()
 
     print()
     if FAILS:

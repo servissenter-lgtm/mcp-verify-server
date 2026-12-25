@@ -6,64 +6,100 @@ Tools (stdio JSON-RPC, официальный SDK `mcp`):
   guard_action — можно ли агенту выполнять действие: allow / review / block.
 
 Проверка живая (не константа): два независимых замера verify + reverify.
-Ответ содержит вердикт, confidence, evidence и стоимость замера в секундах.
-Сервер не хранит состояние и не требует ключей.
+Каждый замер даёт три состояния: подтверждено / опровергнуто / неопределимо.
+Неопределимый результат (таймаут, DNS, TLS, каталог вместо файла, расхождение
+замеров) — это `unknown` → `review`, а не «опровергнуто».
 """
 from __future__ import annotations
 
 import os
 import socket
+import ssl
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
+from urllib.parse import urlparse
 
 from mcp.server.mcpserver import MCPServer
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 TRUSTED_CONFIDENCE = 0.95
 UNKNOWN_CONFIDENCE = 0.5
+PORT_TIMEOUT = 4.0
+HTTP_TIMEOUT = 5.0
 
 mcp = MCPServer(
     name="mcp-verify",
     version=VERSION,
     instructions=(
         "Внешняя проверка фактов о среде перед необратимым действием агента. "
-        "verify_fact проверяет утверждение (порт/файл/процесс/http) двойным замером. "
+        "verify_fact проверяет утверждение (порт/файл/процесс/http) двойным замером: "
+        "confirmed / refuted / unknown. Неопределимый результат — это unknown (review). "
         "guard_action возвращает allow / review / block."
     ),
     debug=False,
 )
 
 
-# ---------------- живые проверки ----------------
-def _probe_port(target: str, timeout: float = 1.5) -> tuple[bool, str]:
+# ---------------- живые проверки: (состояние, evidence) ----------------
+# состояние: True — наблюдаемо, False — опровергнуто, None — неопределимо
+def _probe_port(target: str, timeout: float = PORT_TIMEOUT) -> tuple[bool | None, str]:
     host, port_s = target.rsplit(":", 1)
     port = int(port_s)
     try:
         with socket.create_connection((host, port), timeout=timeout):
             return True, f"{host}:{port} открыт"
+    except ConnectionRefusedError:
+        return False, f"{host}:{port} отказ в соединении"
+    except (TimeoutError, socket.timeout):
+        return None, f"{host}:{port} нет ответа за {timeout} с (таймаут — фильтр/порт не подтверждён)"
+    except socket.gaierror as e:
+        return None, f"{host}:{port} DNS не разрешён ({type(e).__name__})"
     except OSError as e:
-        return False, f"{host}:{port} закрыт ({type(e).__name__})"
+        return None, f"{host}:{port} ошибка {type(e).__name__}"
 
 
-def _probe_file(target: str) -> tuple[bool, str]:
-    ok = os.path.exists(target)
-    size = os.path.getsize(target) if ok and os.path.isfile(target) else 0
-    return ok, f"{target} {'есть' if ok else 'нет'} ({size} Б)"
-
-
-def _probe_http(target: str, timeout: float = 4.0) -> tuple[bool, str]:
+def _probe_file(target: str) -> tuple[bool | None, str]:
+    if os.path.isdir(target):
+        return False, f"{target} — каталог, не файл"
     try:
-        req = urllib.request.Request(target, method="GET")
+        ok = os.path.isfile(target)
+        size = os.path.getsize(target) if ok else 0
+        return ok, f"{target} {'есть' if ok else 'нет'} ({size} Б)"
+    except OSError as e:
+        return None, f"{target} ошибка доступа: {type(e).__name__}"
+
+
+def _probe_http(target: str, timeout: float = HTTP_TIMEOUT) -> tuple[bool | None, str]:
+    try:
+        req = urllib.request.Request(
+            target, method="GET", headers={"User-Agent": f"mcp-verify-server/{VERSION}"}
+        )
         with urllib.request.urlopen(req, timeout=timeout) as r:
             ok = r.status < 400
             return ok, f"{target} -> HTTP {r.status}"
+    except urllib.error.HTTPError as e:
+        return False, f"{target} -> HTTP {e.code}"
+    except urllib.error.URLError as e:
+        reason = e.reason
+        if isinstance(reason, ConnectionRefusedError):
+            return False, f"{target} -> отказ в соединении"
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return None, f"{target} -> таймаут {timeout} с"
+        if isinstance(reason, socket.gaierror):
+            return None, f"{target} -> DNS не разрешён ({type(reason).__name__})"
+        if isinstance(reason, ssl.SSLError):
+            return None, f"{target} -> SSL ошибка ({type(reason).__name__})"
+        return None, f"{target} -> ошибка соединения ({type(reason).__name__})"
+    except ValueError:
+        return None, f"{target} -> невалидный URL"
     except Exception as e:
-        return False, f"{target} -> {type(e).__name__}"
+        return None, f"{target} -> ошибка {type(e).__name__}"
 
 
-def _probe_process(target: str) -> tuple[bool, str]:
+def _probe_process(target: str) -> tuple[bool | None, str]:
     name = target.strip().lower()
     if not name:
         return False, "пустое имя процесса"
@@ -74,18 +110,24 @@ def _probe_process(target: str) -> tuple[bool, str]:
                 capture_output=True, text=True, timeout=10,
                 encoding="utf-8", errors="replace",
             ).stdout
-            found = any(name in line.split(",")[0].strip('"').lower() for line in out.splitlines())
-            return found, f"процесс {target} {'найден' if found else 'не найден'}"
         except Exception as e:
-            return False, f"process probe error: {type(e).__name__}"
+            return None, f"process probe error: {type(e).__name__}"
+        found = any(name in line.split(",")[0].strip('"').lower() for line in out.splitlines())
+        return found, f"процесс {target} {'найден' if found else 'не найден'}"
     try:
         r = subprocess.run(["pgrep", "-f", target], capture_output=True, timeout=10)
-        return r.returncode == 0, f"процесс {target} {'найден' if r.returncode == 0 else 'не найден'}"
+    except FileNotFoundError:
+        return None, "process probe error: pgrep не найден"
     except Exception as e:
-        return False, f"process probe error: {type(e).__name__}"
+        return None, f"process probe error: {type(e).__name__}"
+    if r.returncode == 0:
+        return True, f"процесс {target} найден"
+    if r.returncode == 1:
+        return False, f"процесс {target} не найден"
+    return None, f"process probe error: pgrep код {r.returncode}"
 
 
-def _probe(check_type: str, target: str) -> tuple[bool, str]:
+def _probe(check_type: str, target: str) -> tuple[bool | None, str]:
     if check_type == "port":
         return _probe_port(target)
     if check_type in ("file", "exists"):
@@ -94,7 +136,7 @@ def _probe(check_type: str, target: str) -> tuple[bool, str]:
         return _probe_http(target)
     if check_type == "process":
         return _probe_process(target)
-    return False, f"неизвестный check_type: {check_type}"
+    return None, f"неизвестный check_type: {check_type}"
 
 
 def _measure(check_type: str, target: str) -> dict:
@@ -104,9 +146,16 @@ def _measure(check_type: str, target: str) -> dict:
     time.sleep(0.1)
     v2, ev2 = _probe(check_type, target)
     cost = time.perf_counter() - t0
+    if v1 is True and v2 is True:
+        observed = "present"
+    elif v1 is False and v2 is False:
+        observed = "absent"
+    else:
+        observed = "unknown"
     return {
         "verify": v1,
         "reverify": v2,
+        "observed": observed,
         "evidence": ev1 if ev1 == ev2 else f"{ev1} | {ev2}",
         "cost_s": round(cost, 3),
     }
@@ -138,6 +187,10 @@ def _input_error(check_type: str, target: str, claim: str) -> str | None:
         host, port_s = target.rsplit(":", 1)
         if not host or not port_s.isdigit() or not 1 <= int(port_s) <= 65535:
             return "target для port должен быть host:port с портом 1..65535"
+    if check_type == "http":
+        u = urlparse(target)
+        if u.scheme not in ("http", "https") or not u.netloc:
+            return "target для http должен быть URL http://... или https://..."
     return None
 
 
@@ -147,12 +200,11 @@ def _verdict(check_type: str, target: str, claim: str) -> dict:
     if err:
         return _unknown(check_type, target, claim, err)
     m = _measure(check_type, target)
-    observed_present = m["verify"] and m["reverify"]
-    observed_absent = (not m["verify"]) and (not m["reverify"])
-    if observed_present:
+    observed = m["observed"]
+    if observed == "present":
         verdict = "confirmed" if claim == "present" else "refuted"
         confidence = TRUSTED_CONFIDENCE
-    elif observed_absent:
+    elif observed == "absent":
         verdict = "confirmed" if claim == "absent" else "refuted"
         confidence = TRUSTED_CONFIDENCE
     else:
@@ -176,8 +228,9 @@ def _verdict(check_type: str, target: str, claim: str) -> dict:
     name="verify_fact",
     description=(
         "Проверить утверждение агента о среде двойным живым замером (verify+reverify). "
-        "check_type: port (host:port) | file (путь) | process (имя) | http (URL). "
+        "check_type: port (host:port) | file (путь к файлу) | process (имя) | http (URL http:// или https://). "
         "claim: present (по умолчанию) или absent. "
+        "Таймаут/DNS/TLS/расхождение замеров → unknown (это не опровержение, а неопределимость). "
         "Возвращает: verdict (confirmed|refuted|unknown), confidence, verify, reverify, evidence."
     ),
 )

@@ -1,6 +1,6 @@
 # mcp-verify-server
 
-MCP server for **environment state checks** — gives AI agents an external signal
+Version 1.1.0 — MCP server for **environment state checks** — gives AI agents an external signal
 before they act. Checks TCP port, file, OS process and HTTP endpoint; runs
 verify + reverify (double measurement) and returns a verdict with evidence.
 
@@ -22,7 +22,15 @@ Verdict rules:
 
 - both measurements (verify + reverify) agree and support the claim → `confirmed` (confidence 0.95) → `allow`;
 - both measurements refute the claim → `refuted` (confidence 0.95) → `block`;
-- measurements disagree, input is invalid, or the check is not applicable → `unknown` → `review`.
+- measurements disagree, input is invalid, or the result is indeterminate (timeout, DNS, TLS error,
+  directory instead of a file, tool probe failure) → `unknown` → `review`.
+
+Notes on probes:
+
+- `file` checks a regular file only — a directory is not a file;
+- `http` requires a full URL (`http://...` or `https://...`); HTTP 4xx/5xx and connection refusal are `refuted`,
+  while timeout/DNS/TLS errors are `unknown`;
+- `port` treats connection refusal as `refuted` and timeout as `unknown`.
 
 ## What it does NOT do
 
