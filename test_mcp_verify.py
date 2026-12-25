@@ -109,6 +109,7 @@ async def main() -> int:
                 check("verify_fact confirmed", fact.get("verdict") == "confirmed",
                       f"verdict={fact.get('verdict')} confidence={fact.get('confidence')}")
                 check("verify+reverify", fact.get("verify") is True and fact.get("reverify") is True, str(fact.get("evidence")))
+                check("observed=present", fact.get("observed") == "present", f"observed={fact.get('observed')}")
                 guard = await call(session, "guard_action", {"action": "deploy", "check_type": "port", "target": open_addr})
                 print("   guard:", json.dumps({k: guard[k] for k in ("verdict", "confidence", "why")}, ensure_ascii=False))
                 check("guard_action allow", guard.get("verdict") == "allow", f"verdict={guard.get('verdict')}")
@@ -165,6 +166,37 @@ async def main() -> int:
                 fact = await call(session, "verify_fact", {"check_type": "process", "target": "no_such_proc_xyz"})
                 print("   fact:", json.dumps(fact, ensure_ascii=False))
                 check("process no_such_proc_xyz → refuted", fact.get("verdict") == "refuted", f"verdict={fact.get('verdict')}")
+
+                print("Кейс 8: IPv6 [::1]:port и timeout_s")
+                s6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+                s6.bind(("::1", 0))
+                s6.listen(16)
+                s6.settimeout(0.2)
+                port6 = s6.getsockname()[1]
+                stop6 = threading.Event()
+
+                def accept6() -> None:
+                    while not stop6.is_set():
+                        try:
+                            c6, _ = s6.accept()
+                            c6.close()
+                        except OSError:
+                            continue
+
+                threading.Thread(target=accept6, daemon=True).start()
+                try:
+                    fact = await call(session, "verify_fact", {"check_type": "port", "target": f"[::1]:{port6}"})
+                    print("   fact:", json.dumps(fact, ensure_ascii=False))
+                    check("IPv6 [::1]:port → confirmed", fact.get("verdict") == "confirmed", f"verdict={fact.get('verdict')}")
+                finally:
+                    stop6.set()
+                    s6.close()
+                fact = await call(session, "verify_fact", {"check_type": "file", "target": SERVER, "timeout_s": 2})
+                print("   fact:", json.dumps(fact, ensure_ascii=False))
+                check("timeout_s принимается", fact.get("verdict") == "confirmed", f"verdict={fact.get('verdict')}")
+                fact = await call(session, "verify_fact", {"check_type": "file", "target": SERVER, "timeout_s": 0})
+                print("   fact:", json.dumps(fact, ensure_ascii=False))
+                check("timeout_s вне диапазона → unknown", fact.get("verdict") == "unknown", f"verdict={fact.get('verdict')}")
 
                 print("Доп: некорректный вход → review")
                 bad = await call(session, "guard_action", {"action": "x", "check_type": "dns", "target": "example.com"})

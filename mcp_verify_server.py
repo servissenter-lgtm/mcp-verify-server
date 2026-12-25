@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 
 from mcp.server.mcpserver import MCPServer
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 TRUSTED_CONFIDENCE = 0.95
 UNKNOWN_CONFIDENCE = 0.5
 PORT_TIMEOUT = 4.0
@@ -43,11 +43,24 @@ mcp = MCPServer(
 )
 
 
+# ---------------- разбор адреса ----------------
+def _parse_host_port(target: str) -> tuple[str, int]:
+    """host:port или [IPv6]:port -> (host, port)."""
+    if target.startswith("["):
+        end = target.find("]")
+        if end == -1 or end + 1 >= len(target) or target[end + 1] != ":":
+            raise ValueError("ожидается [IPv6]:port")
+        host = target[1:end]
+        port_s = target[end + 2:]
+    else:
+        host, port_s = target.rsplit(":", 1)
+    return host, int(port_s)
+
+
 # ---------------- живые проверки: (состояние, evidence) ----------------
 # состояние: True — наблюдаемо, False — опровергнуто, None — неопределимо
 def _probe_port(target: str, timeout: float = PORT_TIMEOUT) -> tuple[bool | None, str]:
-    host, port_s = target.rsplit(":", 1)
-    port = int(port_s)
+    host, port = _parse_host_port(target)
     try:
         with socket.create_connection((host, port), timeout=timeout):
             return True, f"{host}:{port} открыт"
@@ -127,24 +140,24 @@ def _probe_process(target: str) -> tuple[bool | None, str]:
     return None, f"process probe error: pgrep код {r.returncode}"
 
 
-def _probe(check_type: str, target: str) -> tuple[bool | None, str]:
+def _probe(check_type: str, target: str, timeout: float | None = None) -> tuple[bool | None, str]:
     if check_type == "port":
-        return _probe_port(target)
+        return _probe_port(target, timeout if timeout else PORT_TIMEOUT)
     if check_type in ("file", "exists"):
         return _probe_file(target)
     if check_type == "http":
-        return _probe_http(target)
+        return _probe_http(target, timeout if timeout else HTTP_TIMEOUT)
     if check_type == "process":
         return _probe_process(target)
     return None, f"неизвестный check_type: {check_type}"
 
 
-def _measure(check_type: str, target: str) -> dict:
+def _measure(check_type: str, target: str, timeout: float | None = None) -> dict:
     """Двойной независимый замер (verify + reverify)."""
     t0 = time.perf_counter()
-    v1, ev1 = _probe(check_type, target)
+    v1, ev1 = _probe(check_type, target, timeout)
     time.sleep(0.1)
-    v2, ev2 = _probe(check_type, target)
+    v2, ev2 = _probe(check_type, target, timeout)
     cost = time.perf_counter() - t0
     if v1 is True and v2 is True:
         observed = "present"
@@ -166,6 +179,7 @@ def _unknown(check_type: str, target: str, claim: str, reason: str) -> dict:
         "tool": "verify_fact",
         "claim": {"check_type": check_type, "target": target, "state": claim},
         "verdict": "unknown",
+        "observed": "unknown",
         "confidence": 0.0,
         "verify": None,
         "reverify": None,
@@ -183,9 +197,12 @@ def _input_error(check_type: str, target: str, claim: str) -> str | None:
         return "claim должен быть present или absent"
     if check_type == "port":
         if ":" not in target:
-            return "target для port должен быть host:port"
-        host, port_s = target.rsplit(":", 1)
-        if not host or not port_s.isdigit() or not 1 <= int(port_s) <= 65535:
+            return "target для port должен быть host:port (IPv6: [адрес]:порт)"
+        try:
+            host, port = _parse_host_port(target)
+        except ValueError:
+            return "target для port должен быть host:port с портом 1..65535"
+        if not host or not 1 <= port <= 65535:
             return "target для port должен быть host:port с портом 1..65535"
     if check_type == "http":
         u = urlparse(target)
@@ -194,12 +211,20 @@ def _input_error(check_type: str, target: str, claim: str) -> str | None:
     return None
 
 
-def _verdict(check_type: str, target: str, claim: str) -> dict:
+def _verdict(check_type: str, target: str, claim: str, timeout_s: float | None = None) -> dict:
     claim = (claim or "present").strip().lower()
     err = _input_error(check_type, target, claim)
     if err:
         return _unknown(check_type, target, claim, err)
-    m = _measure(check_type, target)
+    tmo = None
+    if timeout_s is not None:
+        try:
+            tmo = float(timeout_s)
+        except (TypeError, ValueError):
+            return _unknown(check_type, target, claim, "timeout_s должен быть числом в диапазоне 0.2..30 с")
+        if not 0.2 <= tmo <= 30:
+            return _unknown(check_type, target, claim, "timeout_s должен быть в диапазоне 0.2..30 с")
+    m = _measure(check_type, target, tmo)
     observed = m["observed"]
     if observed == "present":
         verdict = "confirmed" if claim == "present" else "refuted"
@@ -214,6 +239,7 @@ def _verdict(check_type: str, target: str, claim: str) -> dict:
         "tool": "verify_fact",
         "claim": {"check_type": check_type, "target": target, "state": claim},
         "verdict": verdict,
+        "observed": observed,
         "confidence": confidence,
         "verify": m["verify"],
         "reverify": m["reverify"],
@@ -228,27 +254,41 @@ def _verdict(check_type: str, target: str, claim: str) -> dict:
     name="verify_fact",
     description=(
         "Проверить утверждение агента о среде двойным живым замером (verify+reverify). "
-        "check_type: port (host:port) | file (путь к файлу) | process (имя) | http (URL http:// или https://). "
-        "claim: present (по умолчанию) или absent. "
+        "check_type: port (host:port или [IPv6]:port) | file (путь к файлу) | process (имя) | "
+        "http (URL http:// или https://). claim: present (по умолчанию) или absent. "
+        "timeout_s — опционально 0.2..30 с на один замер. "
         "Таймаут/DNS/TLS/расхождение замеров → unknown (это не опровержение, а неопределимость). "
-        "Возвращает: verdict (confirmed|refuted|unknown), confidence, verify, reverify, evidence."
+        "Возвращает: verdict (confirmed|refuted|unknown), observed (present|absent|unknown), "
+        "confidence, verify, reverify, evidence, cost_s."
     ),
 )
-def verify_fact(check_type: str, target: str, claim: str = "present") -> dict:
-    return _verdict((check_type or "").strip(), (target or "").strip(), claim)
+def verify_fact(
+    check_type: str,
+    target: str,
+    claim: str = "present",
+    timeout_s: float | None = None,
+) -> dict:
+    return _verdict((check_type or "").strip(), (target or "").strip(), claim, timeout_s)
 
 
 @mcp.tool(
     name="guard_action",
     description=(
         "Разрешить ли агенту действие по факту о среде. "
+        "timeout_s — опционально 0.2..30 с. "
         "Возвращает verdict: allow (факт подтверждён), block (факт опровергнут), "
         "review (не удалось проверить или ошибка входа)."
     ),
 )
-def guard_action(action: str, check_type: str, target: str, claim: str = "present") -> dict:
+def guard_action(
+    action: str,
+    check_type: str,
+    target: str,
+    claim: str = "present",
+    timeout_s: float | None = None,
+) -> dict:
     action = (action or "").strip() or "unspecified"
-    fact = _verdict((check_type or "").strip(), (target or "").strip(), claim)
+    fact = _verdict((check_type or "").strip(), (target or "").strip(), claim, timeout_s)
     verdict_map = {"confirmed": "allow", "refuted": "block", "unknown": "review"}
     guard = verdict_map.get(fact["verdict"], "review")
     why = {
