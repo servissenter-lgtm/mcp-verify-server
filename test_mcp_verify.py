@@ -202,7 +202,7 @@ async def main() -> int:
                 res = await call(session, "verify_many", {"checks": [
                     {"check_type": "file", "target": SERVER},
                     {"check_type": "file", "target": os.path.join(HERE, "__no_such_file__.txt")},
-                    {"check_type": "dns", "target": "example.com"},
+                    {"check_type": "unknown", "target": "example.com"},
                 ]})
                 print("   result:", json.dumps(res, ensure_ascii=False)[:400])
                 check("verify_many total=3", res.get("total") == 3, f"total={res.get('total')}")
@@ -211,8 +211,17 @@ async def main() -> int:
                 bad = await call(session, "verify_many", {"checks": []})
                 check("verify_many пустой список → error", bool(bad.get("error")), str(bad.get("error"))[:60])
 
+                print("Кейс 10: dns — localhost разрешается, выдуманное имя нет")
+                fact = await call(session, "verify_fact", {"check_type": "dns", "target": "localhost"})
+                print("   fact:", json.dumps(fact, ensure_ascii=False))
+                check("dns localhost → confirmed", fact.get("verdict") == "confirmed", f"verdict={fact.get('verdict')}")
+                fact = await call(session, "verify_fact", {"check_type": "dns", "target": "no-such-host-xyz.invalid"})
+                print("   fact:", json.dumps(fact, ensure_ascii=False))
+                check("dns несуществующее имя → refuted или unknown",
+                      fact.get("verdict") in ("refuted", "unknown"), f"verdict={fact.get('verdict')}")
+
                 print("Доп: некорректный вход → review")
-                bad = await call(session, "guard_action", {"action": "x", "check_type": "dns", "target": "example.com"})
+                bad = await call(session, "guard_action", {"action": "x", "check_type": "unknown", "target": "example.com"})
                 check("guard_action review", bad.get("verdict") == "review", f"verdict={bad.get('verdict')}")
     finally:
         stop.set()

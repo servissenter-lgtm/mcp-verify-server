@@ -1,10 +1,10 @@
 # mcp-verify-server
 
-Version 1.3.0 — MCP server for **environment state checks** — gives AI agents an external signal
+Version 1.4.0 — MCP server for **environment state checks** — gives AI agents an external signal
 before they act. Checks TCP port, file, OS process and HTTP endpoint; runs
 verify + reverify (double measurement) and returns a verdict with evidence.
 
-**Checks:** TCP port · file · OS process · HTTP endpoint
+**Checks:** TCP port · file · OS process · HTTP endpoint · DNS name
 **Verdict:** `confirmed` / `refuted` / `unknown` (verify + reverify, confidence 0.95 / 0.5)
 **Guard:** `allow` / `review` / `block` + `why` + nested `fact` (with `evidence`)
 
@@ -15,7 +15,7 @@ verify + reverify (double measurement) and returns a verdict with evidence.
 
 | Tool | Input | Output |
 |---|---|---|
-| `verify_fact` | `check_type` (`port` / `file` / `process` / `http`), `target`, `claim` (`present` default, or `absent`), optional `timeout_s` (0.2–30 s per probe) | `verdict` (`confirmed` / `refuted` / `unknown`), `observed` (`present` / `absent` / `unknown`), `confidence`, `verify`, `reverify`, `evidence`, `cost_s`, `source` |
+| `verify_fact` | `check_type` (`port` / `file` / `process` / `http` / `dns`), `target`, `claim` (`present` default, or `absent`), optional `timeout_s` (0.2–30 s per probe) | `verdict` (`confirmed` / `refuted` / `unknown`), `observed` (`present` / `absent` / `unknown`), `confidence`, `verify`, `reverify`, `evidence`, `cost_s`, `source` |
 | `guard_action` | `action`, `check_type`, `target`, `claim`, optional `timeout_s` | `verdict` (`allow` / `review` / `block`), `confidence`, `why`, nested `fact` |
 | `verify_many` | `checks`: list of up to 20 `{check_type, target, claim?, timeout_s?}` | `total`, `results` (each `verdict`, `observed`, `confidence`, `evidence`, `cost_s`), `summary` (`confirmed` / `refuted` / `unknown`) |
 
@@ -33,7 +33,9 @@ Notes on probes:
   while timeout/DNS/TLS errors are `unknown`;
 - `port` treats connection refusal as `refuted` and timeout as `unknown`;
   both `host:port` and IPv6 `[адрес]:порт` are accepted;
-- `timeout_s` (optional, 0.2–30 s) overrides per-probe timeout; an out-of-range value yields `unknown`.
+- `timeout_s` (optional, 0.2–30 s) overrides per-probe timeout; an out-of-range value yields `unknown`;
+- `dns` resolves the host name: resolvable → `present`, name not found (NXDOMAIN) → `absent`,
+  other DNS errors → `unknown`.
 
 ## What it does NOT do
 
@@ -70,10 +72,10 @@ python test_mcp_verify.py
 # -> ВСЕ ПРОВЕРКИ ПРОШЛИ
 ```
 
-Nine test cases via a real MCP client: `tools/list`; open TCP port → `confirmed` / `allow`;
+Ten test cases via a real MCP client: `tools/list`; open TCP port → `confirmed` / `allow`;
 closed TCP port → `refuted` / `block`; existing and missing file → `confirmed` / `refuted` → `block`;
 claim=absent; directory instead of a file; HTTP 200 / 404 / invalid URL; process check;
-IPv6 `[::1]:port` and `timeout_s`; batch `verify_many`; invalid input → `review`.
+IPv6 `[::1]:port` and `timeout_s`; batch `verify_many`; DNS name check; invalid input → `review`.
 
 ## License
 

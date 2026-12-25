@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 
 from mcp.server.mcpserver import MCPServer
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 TRUSTED_CONFIDENCE = 0.95
 UNKNOWN_CONFIDENCE = 0.5
 PORT_TIMEOUT = 4.0
@@ -112,6 +112,21 @@ def _probe_http(target: str, timeout: float = HTTP_TIMEOUT) -> tuple[bool | None
         return None, f"{target} -> ошибка {type(e).__name__}"
 
 
+def _probe_dns(target: str) -> tuple[bool | None, str]:
+    host = target.strip()
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror as e:
+        code = getattr(e, "errno", None)
+        if code is not None and code == getattr(socket, "EAI_NONAME", code):
+            return False, f"{host}: имя не разрешается (DNS)"
+        return None, f"{host}: ошибка DNS ({type(e).__name__} {code})"
+    except OSError as e:
+        return None, f"{host}: ошибка DNS ({type(e).__name__})"
+    addrs = sorted({ai[4][0] for ai in infos})
+    return True, f"{host} -> {', '.join(addrs[:4])}"
+
+
 def _probe_process(target: str) -> tuple[bool | None, str]:
     name = target.strip().lower()
     if not name:
@@ -149,6 +164,8 @@ def _probe(check_type: str, target: str, timeout: float | None = None) -> tuple[
         return _probe_http(target, timeout if timeout else HTTP_TIMEOUT)
     if check_type == "process":
         return _probe_process(target)
+    if check_type == "dns":
+        return _probe_dns(target)
     return None, f"неизвестный check_type: {check_type}"
 
 
@@ -189,8 +206,8 @@ def _unknown(check_type: str, target: str, claim: str, reason: str) -> dict:
 
 
 def _input_error(check_type: str, target: str, claim: str) -> str | None:
-    if check_type not in ("port", "file", "process", "http"):
-        return "check_type должен быть: port | file | process | http"
+    if check_type not in ("port", "file", "process", "http", "dns"):
+        return "check_type должен быть: port | file | process | http | dns"
     if not target:
         return "target обязателен"
     if claim not in ("present", "absent"):
@@ -255,7 +272,7 @@ def _verdict(check_type: str, target: str, claim: str, timeout_s: float | None =
     description=(
         "Проверить утверждение агента о среде двойным живым замером (verify+reverify). "
         "check_type: port (host:port или [IPv6]:port) | file (путь к файлу) | process (имя) | "
-        "http (URL http:// или https://). claim: present (по умолчанию) или absent. "
+        "http (URL http:// или https://) | dns (имя хоста). claim: present (по умолчанию) или absent. "
         "timeout_s — опционально 0.2..30 с на один замер. "
         "Таймаут/DNS/TLS/расхождение замеров → unknown (это не опровержение, а неопределимость). "
         "Возвращает: verdict (confirmed|refuted|unknown), observed (present|absent|unknown), "
