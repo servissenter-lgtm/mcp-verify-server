@@ -6,7 +6,7 @@ verify + reverify (double measurement) and returns a verdict with evidence.
 
 **Checks:** TCP port · file · OS process · HTTP endpoint
 **Verdict:** `confirmed` / `refuted` / `unknown` (verify + reverify, confidence 0.95 / 0.5)
-**Guard:** `allow` / `review` / `block` + `why` + nested `fact` (with `evidence`, `cost_s` — probe duration in seconds)
+**Guard:** `allow` / `review` / `block` + `why` + nested `fact` (with `evidence`)
 
 **Not:** counterparty/EGRYUL verification · 1C/CRM replacement · billing endpoint
 (stdio cannot charge per call) · remote service (runs locally over stdio).
