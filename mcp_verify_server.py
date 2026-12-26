@@ -1,9 +1,13 @@
 # -*- coding: utf-8 -*-
 """mcp_verify_server.py — MCP-сервер верификации фактов о среде для ИИ-агентов.
 
-Tools (stdio JSON-RPC, официальный SDK `mcp`):
+Tools (JSON-RPC, официальный SDK `mcp`):
   verify_fact  — проверить утверждение агента о среде: порт, файл, процесс, HTTP.
   guard_action — можно ли агенту выполнять действие: allow / review / block.
+
+Транспорт:
+  stdio (по умолчанию) — локально, без оплаты;
+  streamable HTTP (--http) — ключ Bearer, тарифные пакеты вызовов (/mcp, /healthz, /v1/me).
 
 Проверка живая (не константа): два независимых замера verify + reverify.
 Каждый замер даёт три состояния: подтверждено / опровергнуто / неопределимо.
@@ -14,7 +18,10 @@ from __future__ import annotations
 
 import base64
 import datetime
+import ipaddress
+import json
 import os
+import secrets
 import socket
 import ssl
 import subprocess
@@ -27,7 +34,7 @@ from urllib.parse import urlparse
 
 from mcp.server.mcpserver import MCPServer
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 TRUSTED_CONFIDENCE = 0.95
 UNKNOWN_CONFIDENCE = 0.5
 PORT_TIMEOUT = 4.0
@@ -44,6 +51,112 @@ mcp = MCPServer(
     ),
     debug=False,
 )
+
+
+# ---------------- режим работы и политика HTTP-режима ----------------
+MODE = {"http": False, "allow_private": True, "allow_local_checks": True}
+
+CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", "mcp-verify-server")
+KEYS_ENV = "MCP_VERIFY_KEYS"
+DEFAULT_KEYS_FILE = os.path.join(CONFIG_DIR, "keys.json")
+
+
+def _keys_path() -> str:
+    return os.environ.get(KEYS_ENV) or DEFAULT_KEYS_FILE
+
+
+def _load_keys(path: str | None = None) -> dict:
+    p = path or _keys_path()
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("keys"), dict):
+            return data
+    except FileNotFoundError:
+        pass
+    except Exception:
+        pass
+    return {"keys": {}}
+
+
+def _save_keys(data: dict, path: str | None = None) -> None:
+    p = path or _keys_path()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, p)
+
+
+def _new_key(plan: str, credits: int, path: str | None = None) -> str:
+    """Выдать новый ключ клиента (тариф plan, пакет credits вызовов)."""
+    data = _load_keys(path)
+    token = "mv_" + secrets.token_urlsafe(24)
+    data["keys"][token] = {
+        "plan": plan,
+        "credits": int(credits),
+        "used": 0,
+        "created": datetime.datetime.now().astimezone().isoformat(),
+    }
+    _save_keys(data, path)
+    return token
+
+
+def _spend_key(token: str, n: int = 1) -> dict | None:
+    """Списать n вызовов с пакета ключа; вернуть запись ключа или None."""
+    p = _keys_path()
+    data = _load_keys(p)
+    rec = data["keys"].get(token)
+    if rec is None:
+        return None
+    rec["credits"] = int(rec.get("credits", 0)) - n
+    rec["used"] = int(rec.get("used", 0)) + n
+    try:
+        _save_keys(data, p)
+    except Exception:
+        pass
+    return rec
+
+
+def _forbidden_host(host: str) -> bool:
+    """True — адрес локальный/приватный/служебный (нельзя в публичном HTTP-режиме)."""
+    h = (host or "").strip().strip("[]").lower().rstrip(".")
+    if not h:
+        return True
+    if h == "localhost" or h.endswith(".localhost") or h.endswith(".local") or h.endswith(".internal"):
+        return True
+    try:
+        infos = socket.getaddrinfo(h, None)
+    except OSError:
+        return False  # не разрешается — пусть проба сама вернёт unknown
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        except ValueError:
+            return True
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+            return True
+    return False
+
+
+def _policy_error(check_type: str, target: str) -> str | None:
+    """Ограничения HTTP-режима (в stdio всё разрешено)."""
+    if check_type in ("file", "process") and not MODE["allow_local_checks"]:
+        return f"check_type={check_type} недоступен в HTTP-режиме (это проверка локального хоста сервера)"
+    if check_type in ("port", "http", "dns") and not MODE["allow_private"]:
+        host = ""
+        try:
+            if check_type == "port":
+                host, _ = _parse_host_port(target)
+            elif check_type == "http":
+                host = urlparse(target).hostname or ""
+            elif check_type == "dns":
+                host = target.strip()
+        except ValueError:
+            return None
+        if host and _forbidden_host(host):
+            return "target указывает на локальный или приватный адрес — запрещено в HTTP-режиме"
+    return None
 
 
 # ---------------- разбор адреса ----------------
@@ -302,6 +415,9 @@ def _verdict(check_type: str, target: str, claim: str, timeout_s: float | None =
     err = _input_error(check_type, target, claim)
     if err:
         return _unknown(check_type, target, claim, err)
+    perr = _policy_error(check_type, target)
+    if perr:
+        return _unknown(check_type, target, claim, perr)
     tmo = None
     if timeout_s is not None:
         try:
@@ -528,7 +644,177 @@ def _selftest() -> int:
     return 0
 
 
-if __name__ == "__main__":
-    if "--selftest" in sys.argv[1:]:
-        sys.exit(_selftest())
+# ---------------- HTTP-режим: streamable HTTP + ключи Bearer + пакеты вызовов ----------------
+MAX_HTTP_BODY = 2 * 1024 * 1024  # 2 МБ на запрос
+
+
+async def _asgi_json(send, status: int, obj: dict, extra_headers: dict | None = None) -> None:
+    body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    headers = [
+        (b"content-type", b"application/json; charset=utf-8"),
+        (b"content-length", str(len(body)).encode()),
+    ]
+    for k, v in (extra_headers or {}).items():
+        headers.append((k.lower().encode("latin-1"), v.encode("latin-1")))
+    await send({"type": "http.response.start", "status": status, "headers": headers})
+    await send({"type": "http.response.body", "body": body})
+
+
+class _HttpGuard:
+    """ASGI-обёртка: /healthz без ключа, остальное — Bearer-ключ из keys.json.
+
+    POST /mcp со `tools/call` списывает 1 вызов с пакета ключа (после ответа < 400);
+    пакет исчерпан — 402 payment_required. /v1/me — остаток пакета.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "") or ""
+        method = (scope.get("method", "GET") or "GET").upper()
+        hdrs = {}
+        for k, v in scope.get("headers", []):
+            hdrs[k.decode("latin-1").lower()] = v.decode("latin-1")
+
+        if path == "/healthz":
+            await _asgi_json(send, 200, {"status": "ok", "service": "mcp-verify", "version": VERSION, "transport": "http"})
+            return
+
+        auth = hdrs.get("authorization", "")
+        token = auth[7:].strip() if auth.lower().startswith("bearer ") else hdrs.get("x-api-key", "").strip()
+        rec = _load_keys().get("keys", {}).get(token) if token else None
+        if not token or rec is None:
+            await _asgi_json(send, 401, {"error": "unauthorized", "hint": "нужен заголовок Authorization: Bearer <ключ>"},
+                            {"www-authenticate": "Bearer"})
+            return
+
+        if path == "/v1/me" and method == "GET":
+            await _asgi_json(send, 200, {
+                "plan": rec.get("plan"),
+                "credits_left": int(rec.get("credits", 0)),
+                "used": int(rec.get("used", 0)),
+            })
+            return
+
+        body = b""
+        consumed = False
+        if method in ("POST", "PUT", "PATCH"):
+            consumed = True
+            while True:
+                msg = await receive()
+                if msg.get("type") == "http.disconnect":
+                    return
+                if msg.get("type") != "http.request":
+                    continue
+                body += msg.get("body", b"")
+                if len(body) > MAX_HTTP_BODY:
+                    await _asgi_json(send, 413, {"error": "payload_too_large"})
+                    return
+                if not msg.get("more_body", False):
+                    break
+
+        charge = False
+        if method == "POST" and path.rstrip("/") == "/mcp":
+            try:
+                rpc = json.loads(body.decode("utf-8"))
+                charge = isinstance(rpc, dict) and rpc.get("method") == "tools/call"
+            except Exception:
+                charge = False
+        if charge and int(rec.get("credits", 0)) <= 0:
+            await _asgi_json(send, 402, {
+                "error": "payment_required",
+                "message": "Пакет вызовов исчерпан — пополните пакет",
+                "plan": rec.get("plan"),
+                "credits_left": 0,
+            })
+            return
+
+        replayed = {"done": False}
+
+        async def replay():
+            if not replayed["done"]:
+                replayed["done"] = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return await receive()
+
+        state = {"charged": False}
+
+        async def wrapped_send(message):
+            if message.get("type") == "http.response.start":
+                status = int(message.get("status", 500))
+                if charge and status < 400 and not state["charged"]:
+                    state["charged"] = True
+                    _spend_key(token, 1)
+            await send(message)
+
+        await self.app(scope, replay if consumed else receive, wrapped_send)
+
+
+def create_http_app(host: str = "127.0.0.1", streamable_http_path: str = "/mcp", stateless_http: bool = True):
+    """ASGI-приложение HTTP-режима (streamable HTTP + guard)."""
+    app = mcp.streamable_http_app(
+        streamable_http_path=streamable_http_path,
+        stateless_http=stateless_http,
+        json_response=True,
+        host=host,
+    )
+    return _HttpGuard(app)
+
+
+def run_http(host: str = "127.0.0.1", port: int = 8000, allow_private: bool = False,
+             allow_local_checks: bool = False, stateless_http: bool = True, log_level: str = "info") -> None:
+    MODE["http"] = True
+    MODE["allow_private"] = allow_private
+    MODE["allow_local_checks"] = allow_local_checks
+    import uvicorn
+
+    app = create_http_app(host=host, stateless_http=stateless_http)
+    uvicorn.run(app, host=host, port=port, log_level=log_level)
+
+
+def _main(argv: list[str]) -> int:
+    if "--selftest" in argv:
+        return _selftest()
+    if "--new-key" in argv:
+        i = argv.index("--new-key")
+        try:
+            plan = argv[i + 1]
+            credits = int(argv[i + 2])
+        except Exception:
+            print("использование: --new-key PLAN CREDITS   (например: --new-key free 1000)")
+            return 2
+        token = _new_key(plan, credits)
+        print(f"ключ выдан: plan={plan}, credits={credits}, файл={_keys_path()}")
+        print(token)
+        return 0
+    if "--http" in argv:
+        host, port, log_level = "127.0.0.1", 8000, "info"
+        for i, a in enumerate(argv):
+            if a == "--host" and i + 1 < len(argv):
+                host = argv[i + 1]
+            elif a == "--port" and i + 1 < len(argv):
+                try:
+                    port = int(argv[i + 1])
+                except ValueError:
+                    print("--port должен быть числом")
+                    return 2
+            elif a == "--log-level" and i + 1 < len(argv):
+                log_level = argv[i + 1]
+        run_http(
+            host=host,
+            port=port,
+            allow_private="--allow-private-targets" in argv,
+            allow_local_checks="--allow-local-checks" in argv,
+            log_level=log_level,
+        )
+        return 0
     mcp.run(transport="stdio")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_main(sys.argv[1:]))
