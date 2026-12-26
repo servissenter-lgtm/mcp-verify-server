@@ -1,0 +1,13 @@
+# TLS-терминация и проксирование на mcp-verify-server (http на 127.0.0.1:8000)
+# заменить api.example.ru на свой домен (A-запись должна указывать на IP VPS)
+
+api.example.ru {
+    encode gzip
+
+    @mcp path /mcp /mcp/*
+    @api path /v1/me /healthz
+
+    reverse_proxy 127.0.0.1:8000 {
+        header_up X-Real-IP {remote_host}
+    }
+}
