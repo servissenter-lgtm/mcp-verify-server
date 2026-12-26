@@ -34,7 +34,7 @@ from urllib.parse import urlparse
 
 from mcp.server.mcpserver import MCPServer
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 TRUSTED_CONFIDENCE = 0.95
 UNKNOWN_CONFIDENCE = 0.5
 PORT_TIMEOUT = 4.0
@@ -644,6 +644,231 @@ def _selftest() -> int:
     return 0
 
 
+# ---------------- оплата: тарифы, заказы, провайдеры эквайринга ----------------
+PRICING = [
+    {"id": "start", "title": "Старт", "calls": 100, "price_rub": 99},
+    {"id": "work", "title": "Рабочий", "calls": 500, "price_rub": 399},
+    {"id": "pro", "title": "Про", "calls": 2000, "price_rub": 1290},
+]
+
+
+def _pkg(package_id: str) -> dict | None:
+    for p in PRICING:
+        if p["id"] == package_id:
+            return p
+    return None
+
+
+def _orders_path() -> str:
+    return os.environ.get("MCP_VERIFY_ORDERS") or os.path.join(os.path.dirname(_keys_path()), "orders.json")
+
+
+def _load_orders() -> dict:
+    try:
+        with open(_orders_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("orders"), dict):
+            return data
+    except Exception:
+        pass
+    return {"orders": {}}
+
+
+def _save_orders(data: dict) -> None:
+    p = _orders_path()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, p)
+
+
+def _add_credits(token: str, n: int) -> bool:
+    """Начислить n вызовов на ключ клиента (после подтверждённой оплаты)."""
+    p = _keys_path()
+    data = _load_keys(p)
+    rec = data["keys"].get(token)
+    if rec is None:
+        return False
+    rec["credits"] = int(rec.get("credits", 0)) + int(n)
+    _save_keys(data, p)
+    return True
+
+
+class _YooKassaProvider:
+    """ЮKassa API v3 (Basic: shopId:secretKey; Idempotence-Key = id заказа)."""
+
+    name = "yookassa"
+    API = "https://api.yookassa.ru/v3"
+
+    def __init__(self, shop_id: str, secret_key: str, return_url: str = ""):
+        self.shop_id = shop_id
+        self.secret_key = secret_key
+        self.return_url = return_url
+
+    def _request(self, method: str, path: str, payload: dict | None = None, idem: str = "") -> dict:
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(self.API + path, data=data, method=method)
+        auth = base64.b64encode(f"{self.shop_id}:{self.secret_key}".encode("utf-8")).decode("ascii")
+        req.add_header("Authorization", "Basic " + auth)
+        req.add_header("Content-Type", "application/json")
+        if idem:
+            req.add_header("Idempotence-Key", idem)
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    def create_payment(self, order: dict) -> dict:
+        payload = {
+            "amount": {"value": f"{float(order['price_rub']):.2f}", "currency": "RUB"},
+            "capture": True,
+            "confirmation": {"type": "redirect", "return_url": self.return_url or "https://example.com/thanks"},
+            "description": f"mcp-verify: {order['calls']} вызовов (заказ {order['id']})",
+            "metadata": {"order_id": order["id"]},
+        }
+        res = self._request("POST", "/payments", payload, idem=order["id"])
+        return {
+            "payment_id": res.get("id"),
+            "payment_url": (res.get("confirmation") or {}).get("confirmation_url"),
+            "status": res.get("status") or "pending",
+        }
+
+    def check_payment(self, payment_id: str) -> dict:
+        return self._request("GET", f"/payments/{payment_id}")
+
+
+class _FakeProvider:
+    """Провайдер для тестов (env MCP_VERIFY_FAKE_PROVIDER=1): создаёт «оплату» без сети."""
+
+    name = "fake"
+
+    def create_payment(self, order: dict) -> dict:
+        return {"payment_id": "fake_" + order["id"], "payment_url": "https://pay.example/fake/" + order["id"], "status": "pending"}
+
+    def check_payment(self, payment_id: str) -> dict:
+        oid = payment_id[len("fake_"):] if payment_id.startswith("fake_") else ""
+        o = _load_orders()["orders"].get(oid)
+        if not o:
+            return {"id": payment_id, "status": "not_found"}
+        val = o.get("fake_amount", o["price_rub"])
+        return {
+            "id": payment_id,
+            "status": "succeeded",
+            "amount": {"value": f"{float(val):.2f}", "currency": "RUB"},
+            "metadata": {"order_id": oid},
+        }
+
+
+def _payment_provider():
+    if os.environ.get("MCP_VERIFY_FAKE_PROVIDER") == "1":
+        return _FakeProvider()
+    sid = os.environ.get("YOOKASSA_SHOP_ID", "").strip()
+    key = os.environ.get("YOOKASSA_SECRET_KEY", "").strip()
+    if sid and key:
+        return _YooKassaProvider(sid, key, os.environ.get("MCP_VERIFY_RETURN_URL", ""))
+    return None
+
+
+def _create_order(token: str, package_id: str) -> tuple[int, dict]:
+    pkg = _pkg(package_id)
+    if not pkg:
+        return 400, {"error": "unknown_package", "packages": [p["id"] for p in PRICING]}
+    provider = _payment_provider()
+    if provider is None:
+        return 503, {
+            "error": "payment_not_configured",
+            "message": "Оплата картой ещё не подключена (нет YOOKASSA_SHOP_ID/YOOKASSA_SECRET_KEY)",
+        }
+    order = {
+        "id": "ord_" + secrets.token_hex(8),
+        "token": token,
+        "package": pkg["id"],
+        "calls": pkg["calls"],
+        "price_rub": pkg["price_rub"],
+        "currency": "RUB",
+        "status": "pending",
+        "provider": provider.name,
+        "payment_id": None,
+        "payment_url": None,
+        "created": datetime.datetime.now().astimezone().isoformat(),
+    }
+    try:
+        res = provider.create_payment(order)
+    except Exception as e:
+        return 502, {"error": "provider_error", "message": f"{type(e).__name__}: {e}"}
+    order.update({"payment_id": res.get("payment_id"), "payment_url": res.get("payment_url"), "status": res.get("status") or "pending"})
+    orders = _load_orders()
+    orders["orders"][order["id"]] = order
+    _save_orders(orders)
+    return 200, {
+        "order_id": order["id"], "package": pkg["id"], "calls": pkg["calls"],
+        "price_rub": pkg["price_rub"], "currency": "RUB", "status": order["status"],
+        "payment_id": order["payment_id"], "payment_url": order["payment_url"],
+    }
+
+
+def _payment_notify(payload: dict) -> tuple[int, dict]:
+    """Обработка HTTP-уведомления эквайринга (ЮKassa): payment.succeeded -> начислить вызовы."""
+    event = str(payload.get("event", ""))
+    obj = payload.get("object") if isinstance(payload.get("object"), dict) else {}
+    payment_id = str(obj.get("id") or "")
+    if not payment_id:
+        return 400, {"error": "bad_notification"}
+    if event != "payment.succeeded":
+        return 200, {"ok": True, "ignored": event or "unknown_event"}
+    orders = _load_orders()
+    order = None
+    for o in orders["orders"].values():
+        if o.get("payment_id") == payment_id:
+            order = o
+            break
+    if order is None:
+        return 404, {"error": "order_not_found", "payment_id": payment_id}
+    if order.get("status") == "paid":
+        return 200, {"ok": True, "already_paid": True, "order_id": order["id"]}
+    provider = _payment_provider()
+    if provider is None:
+        return 503, {"error": "payment_not_configured"}
+    try:
+        chk = provider.check_payment(payment_id)
+    except Exception as e:
+        return 502, {"error": "provider_check_error", "message": f"{type(e).__name__}: {e}"}
+    if chk.get("status") != "succeeded":
+        return 400, {"error": "payment_not_succeeded", "status": chk.get("status")}
+    amount = chk.get("amount") if isinstance(chk.get("amount"), dict) else {}
+    try:
+        val = float(amount.get("value")) if amount.get("value") is not None else None
+    except (TypeError, ValueError):
+        val = None
+    if val is not None and abs(val - float(order["price_rub"])) > 0.01:
+        return 400, {"error": "amount_mismatch", "expected": order["price_rub"], "got": val}
+    if not _add_credits(order["token"], int(order["calls"])):
+        return 404, {"error": "key_not_found"}
+    order["status"] = "paid"
+    order["paid_at"] = datetime.datetime.now().astimezone().isoformat()
+    _save_orders(orders)
+    return 200, {"ok": True, "order_id": order["id"], "calls_added": order["calls"]}
+
+
+def _pricing_html() -> str:
+    rows = "".join(
+        f"<tr><td>{p['title']}</td><td>{p['calls']} вызовов</td><td>{p['price_rub']} ₽</td>"
+        f"<td>{p['price_rub'] / p['calls']:.2f} ₽/вызов</td></tr>"
+        for p in PRICING
+    )
+    return (
+        "<!doctype html><html lang='ru'><head><meta charset='utf-8'><title>mcp-verify — тарифы</title>"
+        "<style>body{font-family:Segoe UI,Arial,sans-serif;max-width:720px;margin:40px auto;padding:0 16px;color:#222}"
+        "table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #ddd;padding:8px;text-align:left}"
+        "h1{font-size:24px}</style></head><body>"
+        "<h1>mcp-verify-server — тарифы</h1>"
+        "<p>Проверка состояния среды для ИИ-агентов: порт, HTTP, DNS; вердикт confirmed / refuted / unknown.</p>"
+        "<table><tr><th>Пакет</th><th>Вызовов</th><th>Цена</th><th>За вызов</th></tr>" + rows + "</table>"
+        "<p>Один вызов — это один вызов инструмента (verify_many до 20 проверок считается за 1). "
+        "Оплата картой РФ (ЮKassa), ключ — Bearer-токен, остаток — GET /v1/me.</p>"
+        "</body></html>"
+    )
+
+
 # ---------------- HTTP-режим: streamable HTTP + ключи Bearer + пакеты вызовов ----------------
 MAX_HTTP_BODY = 2 * 1024 * 1024  # 2 МБ на запрос
 
@@ -660,11 +885,20 @@ async def _asgi_json(send, status: int, obj: dict, extra_headers: dict | None = 
     await send({"type": "http.response.body", "body": body})
 
 
-class _HttpGuard:
-    """ASGI-обёртка: /healthz без ключа, остальное — Bearer-ключ из keys.json.
+async def _asgi_html(send, status: int, text: str) -> None:
+    body = text.encode("utf-8")
+    await send({"type": "http.response.start", "status": status,
+                "headers": [(b"content-type", b"text/html; charset=utf-8"), (b"content-length", str(len(body)).encode())]})
+    await send({"type": "http.response.body", "body": body})
 
-    POST /mcp со `tools/call` списывает 1 вызов с пакета ключа (после ответа < 400);
-    пакет исчерпан — 402 payment_required. /v1/me — остаток пакета.
+
+class _HttpGuard:
+    """ASGI-обёртка HTTP-режима.
+
+    Без ключа: /healthz, /v1/pricing, /pricing (страница тарифов), /v1/payments/notify (вебхук эквайринга,
+    проверяется через API провайдера). Остальное — Bearer-ключ из keys.json.
+    POST /mcp со `tools/call` списывает 1 вызов (после ответа < 400); пакет исчерпан — 402.
+    /v1/me — остаток пакета; POST /v1/orders — заказ на пакет вызовов (ссылка на оплату).
     """
 
     def __init__(self, app):
@@ -684,20 +918,12 @@ class _HttpGuard:
             await _asgi_json(send, 200, {"status": "ok", "service": "mcp-verify", "version": VERSION, "transport": "http"})
             return
 
-        auth = hdrs.get("authorization", "")
-        token = auth[7:].strip() if auth.lower().startswith("bearer ") else hdrs.get("x-api-key", "").strip()
-        rec = _load_keys().get("keys", {}).get(token) if token else None
-        if not token or rec is None:
-            await _asgi_json(send, 401, {"error": "unauthorized", "hint": "нужен заголовок Authorization: Bearer <ключ>"},
-                            {"www-authenticate": "Bearer"})
+        if path == "/v1/pricing" and method == "GET":
+            await _asgi_json(send, 200, {"currency": "RUB", "packages": PRICING})
             return
 
-        if path == "/v1/me" and method == "GET":
-            await _asgi_json(send, 200, {
-                "plan": rec.get("plan"),
-                "credits_left": int(rec.get("credits", 0)),
-                "used": int(rec.get("used", 0)),
-            })
+        if path == "/pricing" and method == "GET":
+            await _asgi_html(send, 200, _pricing_html())
             return
 
         body = b""
@@ -716,6 +942,44 @@ class _HttpGuard:
                     return
                 if not msg.get("more_body", False):
                     break
+
+        if path == "/v1/payments/notify" and method == "POST":
+            try:
+                payload = json.loads(body.decode("utf-8") or "{}")
+                if not isinstance(payload, dict):
+                    raise ValueError("not an object")
+            except Exception:
+                await _asgi_json(send, 400, {"error": "bad_json"})
+                return
+            status, out = _payment_notify(payload)
+            await _asgi_json(send, status, out)
+            return
+
+        auth = hdrs.get("authorization", "")
+        token = auth[7:].strip() if auth.lower().startswith("bearer ") else hdrs.get("x-api-key", "").strip()
+        rec = _load_keys().get("keys", {}).get(token) if token else None
+        if not token or rec is None:
+            await _asgi_json(send, 401, {"error": "unauthorized", "hint": "нужен заголовок Authorization: Bearer <ключ>"},
+                            {"www-authenticate": "Bearer"})
+            return
+
+        if path == "/v1/me" and method == "GET":
+            await _asgi_json(send, 200, {
+                "plan": rec.get("plan"),
+                "credits_left": int(rec.get("credits", 0)),
+                "used": int(rec.get("used", 0)),
+            })
+            return
+
+        if path == "/v1/orders" and method == "POST":
+            try:
+                reqd = json.loads(body.decode("utf-8") or "{}")
+                package_id = str(reqd.get("package") or "") if isinstance(reqd, dict) else ""
+            except Exception:
+                package_id = ""
+            status, out = _create_order(token, package_id)
+            await _asgi_json(send, status, out)
+            return
 
         charge = False
         if method == "POST" and path.rstrip("/") == "/mcp":

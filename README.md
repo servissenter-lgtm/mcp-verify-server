@@ -1,6 +1,6 @@
 # mcp-verify-server
 
-Version 1.6.0 — MCP server for **environment state checks** — gives AI agents an external signal
+Version 1.7.0 — MCP server for **environment state checks** — gives AI agents an external signal
 before they act. Checks TCP port, file, OS process and HTTP endpoint; runs
 verify + reverify (double measurement) and returns a verdict with evidence.
 
@@ -8,9 +8,10 @@ verify + reverify (double measurement) and returns a verdict with evidence.
 **Verdict:** `confirmed` / `refuted` / `unknown` (verify + reverify, confidence 0.95 / 0.5)
 **Guard:** `allow` / `review` / `block` + `why` + nested `fact` (with `evidence`)
 **Transports:** stdio (local, free) · streamable HTTP (`--http`, Bearer key + call packages)
+**Payments (HTTP mode):** pricing, orders, provider webhook (ЮKassa API v3) → credits on the key
 
 **Not:** counterparty/EGRYUL verification · 1C/CRM replacement · payment gateway by itself
-(HTTP mode only meters call packages; card acquiring is a separate integration).
+(you connect your own ЮKassa shop via env vars; without them orders answer 503 payment_not_configured).
 
 ## Tools
 
@@ -67,7 +68,7 @@ python mcp_verify_server.py --http --host 127.0.0.1 --port 8000
 ```
 
 - MCP endpoint: `POST http://127.0.0.1:8000/mcp` (Streamable HTTP, stateless, JSON responses)
-- `GET /healthz` — no key: `{"status":"ok","service":"mcp-verify","version":"1.6.0"}`
+- `GET /healthz` — no key: `{"status":"ok","service":"mcp-verify","version":"1.7.0"}`
 - `GET /v1/me` — with key: `{"plan": ..., "credits_left": ..., "used": ...}`
 - Auth: `Authorization: Bearer <key>` (token from `--new-key`; `keys.json` may also be set via `MCP_VERIFY_KEYS`)
 - Metering: each `tools/call` request spends 1 credit (a whole `verify_many` batch counts as 1);
@@ -78,8 +79,21 @@ python mcp_verify_server.py --http --host 127.0.0.1 --port 8000
   loopback/private/link-local addresses are refused (`unknown`, evidence explains why — SSRF guard).
   For your own private network run with `--allow-private-targets` and/or `--allow-local-checks`.
 
-Notes: keys/credits are stored in a local JSON file (simple metering, no payment integration);
-for production put the server behind a reverse proxy with TLS.
+### Payment flow (card, ЮKassa API v3)
+
+Pricing is a constant list in the server (`PRICING`: `start` 100 calls / 99 ₽, `work` 500 / 399 ₽, `pro` 2000 / 1290 ₽).
+
+- `GET /v1/pricing` — JSON price list (no key); `GET /pricing` — HTML page (no key)
+- `POST /v1/orders` with Bearer key and `{"package":"work"}` → `order_id`, `payment_url` (redirect to pay),
+  `calls`, `price_rub`; the order is stored in `orders.json` (next to `keys.json` or `MCP_VERIFY_ORDERS`)
+- provider calls `POST /v1/payments/notify` (no Bearer): the server re-checks the payment with
+  `GET https://api.yookassa.ru/v3/payments/{id}`, verifies `status == succeeded` and the amount equals the order price,
+  then adds `calls` credits to the key (idempotent: a repeated notification does not double-charge)
+- env vars for a live shop: `YOOKASSA_SHOP_ID`, `YOOKASSA_SECRET_KEY`, `MCP_VERIFY_RETURN_URL`;
+  without them orders answer `503 payment_not_configured`. `MCP_VERIFY_FAKE_PROVIDER=1` runs a local test provider.
+
+Notes: keys/credits/orders are stored in local JSON files (simple metering; for production put the server
+behind a reverse proxy with TLS).
 
 ## MCP client config (stdio)
 
@@ -99,6 +113,7 @@ for production put the server behind a reverse proxy with TLS.
 ```bash
 python test_mcp_verify.py      # stdio, real MCP client -> ВСЕ ПРОВЕРКИ ПРОШЛИ (12 cases)
 python test_http_server.py     # HTTP mode: auth, metering, 402, policy flags -> HTTP TESTS OK
+python test_billing.py         # payments: pricing, orders, webhook, credits (fake provider) -> BILLING TESTS OK
 python mcp_verify_server.py --selftest
 ```
 

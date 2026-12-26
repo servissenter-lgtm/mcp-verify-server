@@ -8,6 +8,7 @@ User=mcpverify
 Group=mcpverify
 WorkingDirectory=/opt/mcp-verify
 Environment=MCP_VERIFY_KEYS=/etc/mcp-verify/keys.json
+EnvironmentFile=-/etc/mcp-verify/mcp-verify.env
 ExecStart=/opt/mcp-verify/venv/bin/python /opt/mcp-verify/mcp_verify_server.py --http --host 127.0.0.1 --port 8000 --log-level warning
 Restart=always
 RestartSec=3

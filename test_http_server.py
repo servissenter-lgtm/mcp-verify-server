@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """test_http_server.py — тест-кейсы HTTP-режима mcp_verify_server.py (streamable HTTP).
 
 Проверяем: /healthz без ключа, /mcp без ключа → 401, initialize/tools/list с ключом,
@@ -128,7 +128,7 @@ def main() -> int:
             print(srv.stdout.read().decode("utf-8", "replace")[:800] if srv.stdout else "")
             return 1
         st, body = http("GET", f"http://127.0.0.1:{port}/healthz")
-        check("healthz: status=ok, version", st == 200 and body.get("status") == "ok" and body.get("version") == "1.6.0", str(body))
+        check("healthz: status=ok, version", st == 200 and body.get("status") == "ok" and body.get("version") == "1.7.0", str(body))
 
         st, body = http("POST", f"http://127.0.0.1:{port}/mcp", {
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -144,7 +144,7 @@ def main() -> int:
             "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
         }, token="tok_main")
         info = (body.get("result") or {}).get("serverInfo") or {}
-        check("initialize с ключом → mcp-verify 1.6.0", st == 200 and info.get("name") == "mcp-verify" and info.get("version") == "1.6.0",
+        check("initialize с ключом → mcp-verify 1.7.0", st == 200 and info.get("name") == "mcp-verify" and info.get("version") == "1.7.0",
               f"status={st} serverInfo={info}")
 
         st, body = http("POST", f"http://127.0.0.1:{port}/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, token="tok_main")
