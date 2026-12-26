@@ -12,11 +12,14 @@ Tools (stdio JSON-RPC, официальный SDK `mcp`):
 """
 from __future__ import annotations
 
+import base64
+import datetime
 import os
 import socket
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -24,7 +27,7 @@ from urllib.parse import urlparse
 
 from mcp.server.mcpserver import MCPServer
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 TRUSTED_CONFIDENCE = 0.95
 UNKNOWN_CONFIDENCE = 0.5
 PORT_TIMEOUT = 4.0
@@ -55,6 +58,69 @@ def _parse_host_port(target: str) -> tuple[str, int]:
     else:
         host, port_s = target.rsplit(":", 1)
     return host, int(port_s)
+
+
+# ---------------- квитанция (Ed25519, свой ключ на диске, только при установленном cryptography) ----------------
+RECEIPT_DIR = os.path.join(os.path.expanduser("~"), ".config", "mcp-verify-server")
+RECEIPT_KEY = os.path.join(RECEIPT_DIR, "receipt-key")
+_KEY_STATE = None  # (priv, ed25519) | None
+
+
+def _canon(fact: dict) -> bytes:
+    claim = fact.get("claim") or {}
+    tool = fact.get("tool", "verify_fact")
+    parts = [
+        "mcp-verify-receipt-v1", tool,
+        claim.get("check_type", "") or fact.get("action", ""),
+        claim.get("target", ""),
+        claim.get("state", ""),
+        fact.get("verdict", ""),
+        f"{float(fact.get('confidence', 0)):.2f}",
+        fact.get("observed", "unknown"),
+    ]
+    return "\0".join(parts).encode("utf-8")
+
+
+def _make_receipt(fact: dict) -> dict | None:
+    """Подпись Ed25519 канона факта; None — cryptography недоступен."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric import ed25519  # noqa: F811
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    except Exception:
+        return None
+    global _KEY_STATE
+    if _KEY_STATE is None:
+        try:
+            os.makedirs(RECEIPT_DIR, exist_ok=True)
+            if os.path.exists(RECEIPT_KEY):
+                raw = base64.b64decode(open(RECEIPT_KEY).read().strip())
+            else:
+                raw = os.urandom(32)
+                open(RECEIPT_KEY, "w").write(base64.b64encode(raw).decode())
+            priv = ed25519.Ed25519PrivateKey.from_private_bytes(raw[:32])
+            _KEY_STATE = (priv, ed25519, Encoding, PublicFormat)
+        except Exception:
+            _KEY_STATE = False
+    if not _KEY_STATE:
+        return None
+    priv, ed25519, Encoding, PublicFormat = _KEY_STATE
+    claim = fact.get("claim") or {}
+    tool = fact.get("tool", "verify_fact")
+    canon = _canon(fact)
+    try:
+        pub = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        sig = priv.sign(canon)
+    except Exception:
+        return None
+    now = datetime.datetime.now().astimezone().isoformat()
+    return {
+        "alg": "ed25519",
+        "v": 1,
+        "file": RECEIPT_KEY,
+        "pub": base64.b64encode(pub).decode(),
+        "sig": base64.b64encode(sig).decode(),
+        "ts": now,
+    }
 
 
 # ---------------- живые проверки: (состояние, evidence) ----------------
@@ -192,7 +258,7 @@ def _measure(check_type: str, target: str, timeout: float | None = None) -> dict
 
 
 def _unknown(check_type: str, target: str, claim: str, reason: str) -> dict:
-    return {
+    f = {
         "tool": "verify_fact",
         "claim": {"check_type": check_type, "target": target, "state": claim},
         "verdict": "unknown",
@@ -203,6 +269,9 @@ def _unknown(check_type: str, target: str, claim: str, reason: str) -> dict:
         "evidence": reason,
         "cost_s": 0.0,
     }
+    r = _make_receipt(f)
+    f["receipt"] = r if r else {"alg": "none"}
+    return f
 
 
 def _input_error(check_type: str, target: str, claim: str) -> str | None:
@@ -252,7 +321,7 @@ def _verdict(check_type: str, target: str, claim: str, timeout_s: float | None =
     else:
         verdict = "unknown"
         confidence = UNKNOWN_CONFIDENCE
-    return {
+    fact = {
         "tool": "verify_fact",
         "claim": {"check_type": check_type, "target": target, "state": claim},
         "verdict": verdict,
@@ -264,6 +333,9 @@ def _verdict(check_type: str, target: str, claim: str, timeout_s: float | None =
         "cost_s": m["cost_s"],
         "source": "live_probe",
     }
+    rr = _make_receipt(fact)
+    fact["receipt"] = rr if rr else {"alg": "none"}
+    return fact
 
 
 # ---------------- tools ----------------
@@ -374,5 +446,89 @@ def verify_many(checks: list[dict]) -> dict:
     }
 
 
+@mcp.tool(
+    name="verify_receipt",
+    description=(
+        "Проверить Ed25519-квитанцию факта (поле receipt в ответе verify_fact/verify_many). "
+        "fact: объект факта целиком. Возвращает verified (bool) и reason при ошибке. "
+        "Если cryptography не установлен — verified false (alg none)."
+    ),
+)
+def verify_receipt(fact: dict) -> dict:
+    try:
+        fact = dict(fact or {})
+    except Exception:
+        return {"tool": "verify_receipt", "verified": False, "reason": "fact должен быть объектом"}
+    r = fact.get("receipt")
+    if not isinstance(r, dict) or r.get("alg") != "ed25519":
+        return {"tool": "verify_receipt", "verified": False, "reason": "receipt отсутствует или alg != ed25519 (возможно cryptography не установлен)"}
+    try:
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+        pub = ed25519.Ed25519PublicKey.from_public_bytes(base64.b64decode(r["pub"]))
+        pub.verify(base64.b64decode(r["sig"]), _canon(fact))
+        return {"tool": "verify_receipt", "verified": True, "reason": "подпись сходится"}
+    except Exception as e:
+        return {"tool": "verify_receipt", "verified": False, "reason": f"подпись не сходится ({type(e).__name__}: {e})"}
+
+
+def _selftest() -> int:
+    """CLI: python mcp_verify_server.py --selftest — без клиента, 0 = всё ок."""
+    fails = []
+
+    def chk(name, cond, detail):
+        print(("  OK   " if cond else "  FAIL ") + name + " — " + str(detail)[:120])
+        if not cond:
+            fails.append(name)
+
+    # порт открыт/закрыт
+    sock = socket.socket(); sock.bind(("127.0.0.1", 0)); sock.listen(8); sock.settimeout(0.2)
+    host, port = sock.getsockname(); addr = f"{host}:{port}"
+    st = threading.Event()
+
+    def accept_loop():
+        while not st.is_set():
+            try:
+                c, _ = sock.accept(); c.close()
+            except OSError:
+                continue
+
+    threading.Thread(target=accept_loop, daemon=True).start()
+    try:
+        f = _verdict("port", addr, "present")
+        chk("port open -> confirmed", f.get("verdict") == "confirmed", f.get("verdict"))
+        r = verify_receipt(f)
+        chk("receipt verify ok", r.get("verified") is True, r.get("reason"))
+        f2 = {**f, "verdict": "refuted"}
+        r2 = verify_receipt(f2)
+        chk("receipt tamper -> false", r2.get("verified") is False, r2.get("reason"))
+        f3 = _verdict("port", "127.0.0.1:1", "present")
+        chk("port closed -> refuted", f3.get("verdict") == "refuted", f3.get("verdict"))
+    finally:
+        st.set(); sock.close()
+
+    f4 = _verdict("file", __file__, "present")
+    chk("file exists -> confirmed", f4.get("verdict") == "confirmed", f4.get("verdict"))
+    f5 = _verdict("file", ".", "present")
+    chk("dir -> refuted", f5.get("verdict") == "refuted", f5.get("verdict"))
+    f6 = _verdict("dns", "localhost", "present")
+    chk("dns localhost -> confirmed", f6.get("verdict") == "confirmed", f6.get("verdict"))
+    f7 = _verdict("port", "127.0.0.1:99999", "present")
+    chk("bad input -> unknown", f7.get("verdict") == "unknown", f7.get("verdict"))
+    m = verify_many([{"check_type": "file", "target": __file__},
+                     {"check_type": "file", "target": "__no_such_file__.txt"},
+                     {"check_type": "unknown", "target": "example.com"}])
+    chk("verify_many total=3", m.get("total") == 3, m.get("total"))
+    chk("verify_many summary", m.get("summary") == {"confirmed": 1, "refuted": 1, "unknown": 1}, str(m.get("summary")))
+
+    print()
+    if fails:
+        print("SELFTEST FAILED: " + ", ".join(fails))
+        return 1
+    print("SELFTEST OK")
+    return 0
+
+
 if __name__ == "__main__":
+    if "--selftest" in sys.argv[1:]:
+        sys.exit(_selftest())
     mcp.run(transport="stdio")

@@ -101,7 +101,7 @@ async def main() -> int:
                 tools = await session.list_tools()
                 names = sorted(t.name for t in tools.tools)
                 print("Tools:", names)
-                check("tools/list", names == ["guard_action", "verify_fact", "verify_many"], str(names))
+                check("tools/list", names == ["guard_action", "verify_fact", "verify_many", "verify_receipt"], str(names))
 
                 print("Кейс 1: порт слушает, claim=present")
                 fact = await call(session, "verify_fact", {"check_type": "port", "target": open_addr})
@@ -219,6 +219,24 @@ async def main() -> int:
                 print("   fact:", json.dumps(fact, ensure_ascii=False))
                 check("dns несуществующее имя → refuted или unknown",
                       fact.get("verdict") in ("refuted", "unknown"), f"verdict={fact.get('verdict')}")
+
+                print("Кейс 11: selftest CLI (python mcp_verify_server.py --selftest)")
+                import subprocess as _sp
+                code = _sp.run([sys.executable, SERVER, "--selftest"], cwd=HERE, capture_output=True, text=True).returncode
+                out = _sp.run([sys.executable, SERVER, "--selftest"], cwd=HERE, capture_output=True, text=True).stdout
+                print("   returncode:", code, "|", "SELFTEST" in out, "exit 0")
+                check("--selftest exit 0", code == 0 and "SELFTEST OK" in out, out.strip().splitlines()[-1] if out.strip() else "")
+
+                print("Кейс 12: verify_receipt — подпись сходится, подделка ловится")
+                fact = await call(session, "verify_fact", {"check_type": "file", "target": SERVER})
+                vr = await call(session, "verify_receipt", {"fact": fact})
+                print("   verify:", json.dumps(vr, ensure_ascii=False)[:200])
+                check("verify_receipt verified", vr.get("verified") is True, str(vr.get("reason")))
+                tampered = json.loads(json.dumps(fact)); tampered["verdict"] = "refuted"
+                vr2 = await call(session, "verify_receipt", {"fact": tampered})
+                check("подделка → verified false", vr2.get("verified") is False, str(vr2.get("reason")))
+                bad = await call(session, "verify_receipt", {"fact": {}})
+                check("пустой факт → verified false", bad.get("verified") is False, str(bad.get("reason")))
 
                 print("Доп: некорректный вход → review")
                 bad = await call(session, "guard_action", {"action": "x", "check_type": "unknown", "target": "example.com"})

@@ -1,6 +1,6 @@
 # mcp-verify-server
 
-Version 1.4.0 — MCP server for **environment state checks** — gives AI agents an external signal
+Version 1.5.0 — MCP server for **environment state checks** — gives AI agents an external signal
 before they act. Checks TCP port, file, OS process and HTTP endpoint; runs
 verify + reverify (double measurement) and returns a verdict with evidence.
 
@@ -17,7 +17,8 @@ verify + reverify (double measurement) and returns a verdict with evidence.
 |---|---|---|
 | `verify_fact` | `check_type` (`port` / `file` / `process` / `http` / `dns`), `target`, `claim` (`present` default, or `absent`), optional `timeout_s` (0.2–30 s per probe) | `verdict` (`confirmed` / `refuted` / `unknown`), `observed` (`present` / `absent` / `unknown`), `confidence`, `verify`, `reverify`, `evidence`, `cost_s`, `source` |
 | `guard_action` | `action`, `check_type`, `target`, `claim`, optional `timeout_s` | `verdict` (`allow` / `review` / `block`), `confidence`, `why`, nested `fact` |
-| `verify_many` | `checks`: list of up to 20 `{check_type, target, claim?, timeout_s?}` | `total`, `results` (each `verdict`, `observed`, `confidence`, `evidence`, `cost_s`), `summary` (`confirmed` / `refuted` / `unknown`) |
+| `verify_many` | `checks`: list of up to 20 `{check_type, target, claim?, timeout_s?}` | `total`, `results` (each `verdict`, `observed`, `confidence`, `evidence`, `cost_s`, `receipt`), `summary` (`confirmed` / `refuted` / `unknown`) |
+| `verify_receipt` | `fact`: object from verify_fact/verify_many | `verified` (bool), `reason` — checks the Ed25519 receipt signature (key in `~/.config/mcp-verify-server/receipt-key`, created on first run; requires `cryptography`) |
 
 Verdict rules:
 
@@ -72,10 +73,11 @@ python test_mcp_verify.py
 # -> ВСЕ ПРОВЕРКИ ПРОШЛИ
 ```
 
-Ten test cases via a real MCP client: `tools/list`; open TCP port → `confirmed` / `allow`;
+Twelve test cases via a real MCP client (plus `--selftest` CLI): `tools/list`; open TCP port → `confirmed` / `allow`;
 closed TCP port → `refuted` / `block`; existing and missing file → `confirmed` / `refuted` → `block`;
 claim=absent; directory instead of a file; HTTP 200 / 404 / invalid URL; process check;
-IPv6 `[::1]:port` and `timeout_s`; batch `verify_many`; DNS name check; invalid input → `review`.
+IPv6 `[::1]:port` and `timeout_s`; batch `verify_many`; DNS name check; receipt verify (confirm/tamper);
+invalid input → `review`. `--selftest` reproduces the same 10 core cases without a client.
 
 ## License
 
