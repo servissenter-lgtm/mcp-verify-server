@@ -95,6 +95,85 @@ Pricing is a constant list in the server (`PRICING`: `start` 100 calls / 99 ₽,
 Notes: keys/credits/orders are stored in local JSON files (simple metering; for production put the server
 behind a reverse proxy with TLS).
 
+## Examples
+
+### 1) Check a TCP port before deploying (stdio)
+
+```json
+{
+  "method": "tools/call",
+  "params": {
+    "name": "verify_fact",
+    "arguments": {"check_type": "port", "target": "127.0.0.1:8080", "claim": "present"}
+  }
+}
+```
+
+Typical answer: `verdict: "confirmed"`, `observed: "present"`, `confidence: 0.95`,
+`evidence: "127.0.0.1:8080 открыт"`, signed `receipt`.
+
+### 2) Guard an agent action
+
+```json
+{
+  "method": "tools/call",
+  "params": {
+    "name": "guard_action",
+    "arguments": {
+      "action": "restart the service",
+      "check_type": "port",
+      "target": "127.0.0.1:8080",
+      "claim": "present"
+    }
+  }
+}
+```
+
+`verdict: "allow" | "review" | "block"` + `why` + nested `fact` with `evidence`.
+
+### 3) Batch check (up to 20 assertions, one call)
+
+```json
+{
+  "method": "tools/call",
+  "params": {
+    "name": "verify_many",
+    "arguments": {
+      "checks": [
+        {"check_type": "port", "target": "127.0.0.1:8080", "claim": "present"},
+        {"check_type": "file", "target": "/etc/app/config.yaml", "claim": "present"},
+        {"check_type": "http", "target": "https://example.com/health", "claim": "present"}
+      ]
+    }
+  }
+}
+```
+
+### 4) HTTP mode with a client key
+
+```bash
+# health (no key)
+curl -s http://127.0.0.1:8000/healthz
+
+# credits left
+curl -s http://127.0.0.1:8000/v1/me -H "Authorization: Bearer mv_..."
+
+# call verify_fact
+curl -s -X POST http://127.0.0.1:8000/mcp \
+  -H "Authorization: Bearer mv_..." \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"verify_fact","arguments":{"check_type":"dns","target":"example.com","claim":"present"}}}'
+```
+
+### Use cases / search terms
+
+Agent guardrail · environment verification before action · tool-call preflight check ·
+verify claim before action · TCP port check MCP · file existence check MCP · OS process check MCP ·
+HTTP endpoint check MCP · DNS resolution check MCP · double measurement verify+reverify ·
+signed verdict receipt (Ed25519) · allow/review/block decision for an AI agent ·
+MCP server environment state · stdio MCP server · streamable HTTP MCP server.
+
 ## MCP client config (stdio)
 
 ```json
